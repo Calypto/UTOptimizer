@@ -5,18 +5,29 @@ enum EMasterServer
 	MS_333networks,
 	MS_Errorist,
 	MS_333networksAndErrorist,
-	MS_OpenSpy
+	MS_FragNet
 };
 
 enum EPropType
 {
 	PT_bool,
-	PT_string,
 	PT_int,
 	PT_float
 };
 
-var config bool bCollectGarbage;
+// Bits of RepFlags. The selected master server is stored above OPT_MasterShift.
+const OPT_SaveCache          = 1;
+const OPT_FixCacheSizeMegs   = 2;
+const OPT_FixReduceMouseLag  = 4;
+const OPT_FixNetSettings     = 8;
+const OPT_FixRenderer        = 16;
+const OPT_Fix90FPS           = 32;
+const OPT_FixMasterServer    = 64;
+const OPT_DeleteServerCache  = 128;
+const OPT_MasterShift        = 8;
+
+const MASTER_PORT = 28902;
+
 var config bool bSaveCache;
 var config bool bFixCacheSizeMegs;
 var config bool bFixReduceMouseLag;
@@ -26,21 +37,23 @@ var config bool bFix90FPS;
 var config bool bFixMasterServer;
 var config EMasterServer SelectedMasterServer;
 var config bool bDeleteServerCache;
-var config bool bDebugClient;
 
-var bool bModified;
+// The server's settings packed into one non-config int. Config properties are only replicated
+// when they are non-zero (UnChan.cpp: the baseline zeroes them), so a server-side false/0 never
+// reached clients, which then used their own defaults. A non-config int is compared against 0
+// and always arrives whole in the initial bunch.
+var int RepFlags;
 
 replication
 {
-	reliable if (ROLE == ROLE_Authority)
-		bCollectGarbage, bSaveCache, bFixCacheSizeMegs, bFixReduceMouseLag, bFixNetSettings, bFixRenderer, bFix90FPS, bFixMasterServer, SelectedMasterServer, bDeleteServerCache, bDebugClient;
+	reliable if (Role == ROLE_Authority)
+		RepFlags;
 }
 
 static function FillPlayInfo(PlayInfo PlayInfo)
 {
 	Super.FillPlayInfo(PlayInfo);
 
-	PlayInfo.AddSetting("UTOptimizer", "bCollectGarbage", "Collect garbage", 0, 1, "Check");
 	PlayInfo.AddSetting("UTOptimizer", "bSaveCache", "Never clear cache", 0, 1, "Check");
 	PlayInfo.AddSetting("UTOptimizer", "bFixCacheSizeMegs", "Fix CacheSizeMegs", 0, 1, "Check");
 	PlayInfo.AddSetting("UTOptimizer", "bFixReduceMouseLag", "Fix ReduceMouseLag", 0, 1, "Check");
@@ -48,235 +61,226 @@ static function FillPlayInfo(PlayInfo PlayInfo)
 	PlayInfo.AddSetting("UTOptimizer", "bFixRenderer", "Fix renderer settings", 0, 1, "Check");
 	PlayInfo.AddSetting("UTOptimizer", "bFix90FPS", "Fix 90FPS limit", 0, 1, "Check");
 	PlayInfo.AddSetting("UTOptimizer", "bFixMasterServer", "Fix player's master server", 0, 1, "Check");
-	PlayInfo.AddSetting("UTOptimizer", "SelectedMasterServer", "Master server(s) to use:", 0, 1, "Select", "MS_333networks;333networks;MS_Errorist;Errorist;MS_333networksAndErrorist;333networks+Errorist;MS_OpenSpy;OpenSpy");
+	PlayInfo.AddSetting("UTOptimizer", "SelectedMasterServer", "Master server(s) to use:", 0, 1, "Select", "MS_333networks;333networks;MS_Errorist;Errorist;MS_333networksAndErrorist;333networks+Errorist;MS_FragNet;master.frag-net.com");
 	PlayInfo.AddSetting("UTOptimizer", "bDeleteServerCache", "Delete server browser cache", 0, 1, "Check");
-	PlayInfo.AddSetting("UTOptimizer", "bDebugClient", "Message the client if config has been modified", 0, 1, "Check");
 }
 
 static event string GetDescriptionText(string PropName)
 {
 	switch (PropName)
 	{
-		case "bCollectGarbage":	return "obj garbage; may help free some memory";
 		case "bSaveCache": return "PurgeCacheDays=0; prevent redownloading every 30 days";
 		case "bFixCacheSizeMegs": return "CacheSizeMegs=1; reduce OOM crashes";
 		case "bFixReduceMouseLag": return "ReduceMouseLag=False; reduces input latency at same FPS while also increasing FPS";
 		case "bFixNetSettings": return "KeepAliveTime=0.2, Max(Internet)ClientRate=100000000, bDynamicNetSpeed=False, Netspeed 100000000, MaxSimultaneousPings=50, bStandardServersOnly=False";
-		case "bFixRenderer": return "DesiredRefreshRate=0, OverrideDesktopRefreshRate=False, UseVSync=False, UseBVO=True for >30% higher CPU FPS in OpenGL";
+		case "bFixRenderer": return "DesiredRefreshRate=0, UseVSync=False, D3D/D3D9: UseHardwareTL=True, UseHardwareVS=True, D3D: OverrideDesktopRefreshRate=False, OpenGL: UseVBO=True for >30% higher CPU FPS. D3D11Drv: UseVSync=False only";
 		case "bFix90FPS": return "If MaxClientFrameRate<120 or is 200, set to 240";
-		case "bFixMasterServer": return "If a player has at least one Epic master server, replace with the following from the list.";
-		case "SelectedMasterServer": return "333networks/Errorist lower ping to EU, OpenSpy lower ping to NA";
+		case "bFixMasterServer": return "If a player has at least one Epic or OpenSpy master server, replace with the following from the list.";
+		case "SelectedMasterServer": return "333networks/Errorist lower ping to EU, master.frag-net.com lower ping to NA";
 		case "bDeleteServerCache": return "Deletes GUI2K4.UT2k4ServerBrowser ServerCache";
-		case "bDebugClient": return "Message the client if config has been modified";
 	}
 
 	return Super.GetDescriptionText(PropName);
 }
 
-simulated function bool SetProperty(PlayerController PC, string PackageProp, string Prop, EPropType PropType, string value)
+// Runs on the server only (not simulated).
+function PostBeginPlay()
 {
-	local string cmdArgs;
-	local string existingValue;
+	local int F;
 
-	cmdArgs = PackageProp$" "$Prop;
-	existingValue = PC.ConsoleCommand("get "$cmdArgs);
-	switch(PropType)
-	{
-		case PT_bool:
-			if(bool(existingValue) != bool(value))
-				bModified = true;
-			break;
-		case PT_string:
-			if(existingValue != value)
-				bModified = true;
-			break;
-		case PT_int:
-			if(int(existingValue) != int(value))
-				bModified = true;
-			break;
-		case PT_bool:
-			if(bool(existingValue) != bool(value))
-				bModified = true;
-			break;
-	}
+	if (bSaveCache)         F = OPT_SaveCache;
+	if (bFixCacheSizeMegs)  F = F | OPT_FixCacheSizeMegs;
+	if (bFixReduceMouseLag) F = F | OPT_FixReduceMouseLag;
+	if (bFixNetSettings)    F = F | OPT_FixNetSettings;
+	if (bFixRenderer)       F = F | OPT_FixRenderer;
+	if (bFix90FPS)          F = F | OPT_Fix90FPS;
+	if (bFixMasterServer)   F = F | OPT_FixMasterServer;
+	if (bDeleteServerCache) F = F | OPT_DeleteServerCache;
+	RepFlags = F | (int(SelectedMasterServer) << OPT_MasterShift);
 
-	if(bModified)
-	{
-        log("UTOptimizer: Modifying "$PackageProp$" "$Prop$" old value="$existingValue$" new value ="$value);
-		PC.ConsoleCommand("set "$cmdArgs$" "$value);
-	}
-
-	return bModified;
+	// Nothing to apply on a dedicated server; stop Tick from running all match.
+	if (Level.NetMode == NM_DedicatedServer)
+		Disable('Tick');
 }
 
-simulated function Tick(float dt)
+// Sets ClassName.Prop to Value (and saves it) if the current value differs.
+simulated final function SetProperty(PlayerController PC, string ClassName, string Prop, EPropType PropType, string Value)
+{
+	local string Existing;
+	local bool bDiffers;
+
+	Existing = PC.ConsoleCommand("get" @ ClassName @ Prop);
+	switch (PropType)
+	{
+		case PT_bool:
+			bDiffers = bool(Existing) != bool(Value);
+			break;
+		case PT_int:
+			bDiffers = int(Existing) != int(Value);
+			break;
+		case PT_float:
+			bDiffers = float(Existing) != float(Value);
+			break;
+	}
+
+	if (bDiffers)
+	{
+		log("UTOptimizer: Modifying" @ ClassName @ Prop @ "old value=" $ Existing @ "new value=" $ Value);
+		PC.ConsoleCommand("set" @ ClassName @ Prop @ Value);
+	}
+}
+
+simulated function Tick(float DeltaTime)
 {
 	local PlayerController PC;
-	local float MaxFPS;
+	local int F, i, Num;
+	local string Str, RenDev, Addr, Addr2;
 	local bool bHasEpicMasterServer;
-	local int i;
-    local string RenderDevice;
 
-    super.Tick(dt);
-	if(level.NetMode != NM_DedicatedServer)
+	PC = Level.GetLocalPlayerController();
+	if (PC == None)
+		return;
+
+	Disable('Tick');
+	F = RepFlags;
+
+	if ((F & OPT_SaveCache) != 0)
+		SetProperty(PC, "Core.System", "PurgeCacheDays", PT_int, "0");
+
+	if ((F & OPT_FixCacheSizeMegs) != 0)
+		SetProperty(PC, "Engine.GameEngine", "CacheSizeMegs", PT_int, "1");
+
+	if ((F & (OPT_FixReduceMouseLag | OPT_FixRenderer)) != 0)
 	{
-		bModified = false;
-		PC = Level.GetLocalPlayerController();
-		if(PC != None)
+		// RenderDevice is only an ini key, not a property of Engine.Engine; resolve it the way
+		// GUI2K4.Settings_Tabs.GetNativeClassName does. Returns e.g. Class'D3D9Drv.D3D9RenderDevice'.
+		Str = PC.ConsoleCommand("get ini:Engine.Engine.RenderDevice Class");
+		if (Str ~= "Class'D3D9Drv.D3D9RenderDevice'")
+			RenDev = "D3D9Drv.D3D9RenderDevice";
+		else if (Str ~= "Class'D3DDrv.D3DRenderDevice'")
+			RenDev = "D3DDrv.D3DRenderDevice";
+		else if (Str ~= "Class'OpenGLDrv.OpenGLRenderDevice'")
+			RenDev = "OpenGLDrv.OpenGLRenderDevice";
+		else if (Str ~= "Class'D3D11Drv.D3D11RenderDevice'")
+			RenDev = "D3D11Drv.D3D11RenderDevice";
+
+		if (RenDev != "")
 		{
-            RenderDevice = ConsoleCommand("get Engine.Engine RenderDevice");
-			if(bCollectGarbage)
-			{
-				PC.ConsoleCommand("obj garbage");
-			}
-			if(bSaveCache)
-			{
-				SetProperty(PC, "Core.System", "PurgeCacheDays", PT_int, "0");
-			}
-			if(bFixCacheSizeMegs)
-			{
-				SetProperty(PC, "Engine.GameEngine", "CacheSizeMegs", PT_int, "1");
-			}
-			if(bFixReduceMouseLag)
-			{
-                if(RenderDevice ~= "D3DDrv.D3DRenderDevice")
-                    SetProperty(PC, "D3DDrv.D3DRenderDevice", "ReduceMouseLag", PT_bool, "false");
-                else if(RenderDevice ~= "D3D9Drv.D3D9RenderDevice")
-                    SetProperty(PC, "D3D9Drv.D3D9RenderDevice", "ReduceMouseLag", PT_bool, "false");
-                else if(RenderDevice ~= "OpenGLDrv.OpenGLRenderDevice")
-                    SetProperty(PC, "OpenGLDrv.OpenGLRenderDevice", "ReduceMouseLag", PT_bool, "false");
-			}
-			if(bFixNetSettings)
-			{
-				SetProperty(PC, "IpDrv.TcpNetDriver", "KeepAliveTime", PT_float, "0.2");
-				SetProperty(PC, "IpDrv.TcpNetDriver", "MaxClientRate", PT_int, "100000000");
-				SetProperty(PC, "IpDrv.TcpNetDriver", "MaxInternetClientRate", PT_int, "100000000");
-				if(class'Engine.PlayerController'.default.bDynamicNetSpeed)
-				{
-					class'Engine.PlayerController'.default.bDynamicNetSpeed = False;
-					class'Engine.PlayerController'.static.StaticSaveConfig();
-					bModified=true;
-				}
-				if(class'Engine.Player'.default.ConfiguredInternetSpeed != 100000000)
-				{
-					PC.ConsoleCommand("Netspeed 100000000");
-					bModified=true;
-				}
-				SetProperty(PC, "Engine.Player", "ConfiguredInternetSpeed", PT_int, "100000000");
-				SetProperty(PC, "Engine.Player", "ConfiguredLanSpeed", PT_int, "100000000");
-				SetProperty(PC, "XInterface.GUIController", "MaxSimultaneousPings", PT_int, "50");
-				SetProperty(PC, "GUI2K4.UT2k4ServerBrowser", "bStandardServersOnly", PT_bool, "False");
-			}
-			if(bDeleteServerCache)
-			{
-				PC.ConsoleCommand("set GUI2K4.UT2k4ServerBrowser ServerCache ()");
-				bModified=true;
-			}
-			if(bFixRenderer)
-			{
-                if(RenderDevice ~= "D3DDrv.D3DRenderDevice")
-                {
-                    SetProperty(PC, "D3DDrv.D3DRenderDevice", "DesiredRefreshRate", PT_int, "0");
-                    SetProperty(PC, "D3DDrv.D3DRenderDevice", "OverrideDesktopRefreshRate", PT_bool, "False");
-                    SetProperty(PC, "D3DDrv.D3DRenderDevice", "UseHardwareTL", PT_bool, "True");
-                    SetProperty(PC, "D3DDrv.D3DRenderDevice", "UseHardwareVS", PT_bool, "True");
-                    SetProperty(PC, "D3DDrv.D3DRenderDevice", "UseVSync", PT_bool, "False");
-                }
-                else if(RenderDevice ~= "D3D9Drv.D3D9RenderDevice")
-                {
-                    SetProperty(PC, "D3D9Drv.D3D9RenderDevice", "DesiredRefreshRate", PT_int, "0");
-                    SetProperty(PC, "D3D9Drv.D3D9RenderDevice", "OverrideDesktopRefreshRate", PT_bool, "False");
-                    SetProperty(PC, "D3D9Drv.D3D9RenderDevice", "UseHardwareTL", PT_bool, "True");
-                    SetProperty(PC, "D3D9Drv.D3D9RenderDevice", "UseHardwareVS", PT_bool, "True");
-                    SetProperty(PC, "D3D9Drv.D3D9RenderDevice", "UseVSync", PT_bool, "False");
-                }
-                else if(RenderDevice ~= "OpenGLDrv.OpenGLRenderDevice")
-                {
-                    SetProperty(PC, "OpenGLDrv.OpenGLRenderDevice", "DesiredRefreshRate", PT_int, "0");
-                    SetProperty(PC, "OpenGLDrv.OpenGLRenderDevice", "OverrideDesktopRefreshRate", PT_bool, "False");
-                    SetProperty(PC, "OpenGLDrv.OpenGLRenderDevice", "UseVBO", PT_bool, "True");
-                    SetProperty(PC, "OpenGLDrv.OpenGLRenderDevice", "UseVSync", PT_bool, "False");
-                }
-			}
-			if(bFix90FPS)
-			{
-				MaxFPS = class'Engine.LevelInfo'.default.MaxClientFrameRate;
+			if ((F & OPT_FixReduceMouseLag) != 0)
+				SetProperty(PC, RenDev, "ReduceMouseLag", PT_bool, "False");
 
-				// also check for 200 to fix previous setting from old version of utoptimizer
-				// 60hz + 200 max fps = aids
-				if (MaxFPS < 120 || MaxFPS == 200)
-				{
-					class'Engine.LevelInfo'.default.MaxClientFrameRate = 240;
-					class'Engine.LevelInfo'.static.StaticSaveConfig();
-					bModified=true;
-				}
-			}
-			if (bFixMasterServer)
+			if ((F & OPT_FixRenderer) != 0)
 			{
-				bHasEpicMasterServer = false;
-
-				for (i = 0; i < class'IpDrv.MasterServerLink'.default.MasterServerList.Length; i++)
+				SetProperty(PC, RenDev, "UseVSync", PT_bool, "False");
+				// Third-party D3D11Drv: only UseVSync applies. It has no TL/VS/VBO properties, and
+				// what DesiredRefreshRate=0 means there is unknown, so leave that alone.
+				if (RenDev != "D3D11Drv.D3D11RenderDevice")
 				{
-					if ((class'IpDrv.MasterServerLink'.default.MasterServerList[i].Address == "ut2004master1.epicgames.com" ||
-						class'IpDrv.MasterServerLink'.default.MasterServerList[i].Address == "ut2004master2.epicgames.com") &&
-						class'IpDrv.MasterServerLink'.default.MasterServerList[i].Port == 28902)
-					{
-						bHasEpicMasterServer = true;
-						break;
-					}
-				}
-
-				if (bHasEpicMasterServer)
-				{
-					if (SelectedMasterServer == MS_333networks)
-					{
-						class'IpDrv.MasterServerLink'.default.MasterServerList.Length = 1;
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Address = "ut2004master.333networks.com";
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Port = 28902;
-						class'IpDrv.MasterServerLink'.static.StaticSaveConfig();
-						bModified=true;
-					}
-					else if (SelectedMasterServer == MS_Errorist)
-					{
-						class'IpDrv.MasterServerLink'.default.MasterServerList.Length = 1;
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Address = "ut2004master.errorist.eu";
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Port = 28902;
-						class'IpDrv.MasterServerLink'.static.StaticSaveConfig();
-						bModified=true;
-					}
-					else if (SelectedMasterServer == MS_333networksAndErrorist)
-					{
-						class'IpDrv.MasterServerLink'.default.MasterServerList.Length = 2;
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Address = "ut2004master.333networks.com";
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Port = 28902;
-						class'IpDrv.MasterServerLink'.default.MasterServerList[1].Address = "ut2004master.errorist.eu";
-						class'IpDrv.MasterServerLink'.default.MasterServerList[1].Port = 28902;
-						class'IpDrv.MasterServerLink'.static.StaticSaveConfig();
-						bModified=true;
-					}
-					else if (SelectedMasterServer == MS_OpenSpy)
-					{
-						class'IpDrv.MasterServerLink'.default.MasterServerList.Length = 1;
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Address = "utmaster.openspy.net";
-						class'IpDrv.MasterServerLink'.default.MasterServerList[0].Port = 28902;
-						class'IpDrv.MasterServerLink'.static.StaticSaveConfig();
-						bModified=true;
-					}
+					SetProperty(PC, RenDev, "DesiredRefreshRate", PT_int, "0");
+					if (RenDev == "OpenGLDrv.OpenGLRenderDevice")
+						SetProperty(PC, RenDev, "UseVBO", PT_bool, "True");
 					else
 					{
-						Log("Warning: could not determine which master server to use");
+						SetProperty(PC, RenDev, "UseHardwareTL", PT_bool, "True");
+						SetProperty(PC, RenDev, "UseHardwareVS", PT_bool, "True");
+						// Only D3DDrv has this as a property.
+						if (RenDev == "D3DDrv.D3DRenderDevice")
+							SetProperty(PC, RenDev, "OverrideDesktopRefreshRate", PT_bool, "False");
 					}
 				}
-				else
-				{
-					Log("Warning: Default Epic master server not found. Skipping master server modification.");
-				}
-
-				if(bModified && bDebugClient)
-					PC.ClientMessage("Settings have been optimized!");
 			}
-			Disable('Tick');
 		}
+	}
+
+	if ((F & OPT_FixNetSettings) != 0)
+	{
+		SetProperty(PC, "IpDrv.TcpNetDriver", "KeepAliveTime", PT_float, "0.2");
+		SetProperty(PC, "IpDrv.TcpNetDriver", "MaxClientRate", PT_int, "100000000");
+		SetProperty(PC, "IpDrv.TcpNetDriver", "MaxInternetClientRate", PT_int, "100000000");
+		if (class'PlayerController'.default.bDynamicNetSpeed || PC.bDynamicNetSpeed)
+		{
+			// Live instance too, so it applies to this map (PlayerController.uc checks PC.bDynamicNetSpeed).
+			PC.bDynamicNetSpeed = false;
+			class'PlayerController'.default.bDynamicNetSpeed = false;
+			class'PlayerController'.static.StaticSaveConfig();
+		}
+		if (class'Player'.default.ConfiguredInternetSpeed != 100000000)
+			PC.ConsoleCommand("Netspeed 100000000");
+		SetProperty(PC, "Engine.Player", "ConfiguredInternetSpeed", PT_int, "100000000");
+		SetProperty(PC, "Engine.Player", "ConfiguredLanSpeed", PT_int, "100000000");
+		SetProperty(PC, "XInterface.GUIController", "MaxSimultaneousPings", PT_int, "50");
+		SetProperty(PC, "GUI2K4.UT2k4ServerBrowser", "bStandardServersOnly", PT_bool, "False");
+	}
+
+	// Don't "get" ServerCache first: GET exports into a 256-char buffer (UnObj.cpp), which a
+	// large cache would overflow.
+	if ((F & OPT_DeleteServerCache) != 0)
+		PC.ConsoleCommand("set GUI2K4.UT2k4ServerBrowser ServerCache ()");
+
+	if ((F & OPT_Fix90FPS) != 0)
+	{
+		// Also check for 200 to fix the setting from an old version of UTOptimizer
+		// (60Hz + 200 max FPS = bad frame pacing).
+		if (class'LevelInfo'.default.MaxClientFrameRate < 120 || class'LevelInfo'.default.MaxClientFrameRate == 200)
+		{
+			class'LevelInfo'.default.MaxClientFrameRate = 240;
+			class'LevelInfo'.static.StaticSaveConfig();
+			// The engine reads the live Level's value (UnGame.cpp GetMaxTickRate), so apply it now too.
+			Level.MaxClientFrameRate = 240;
+		}
+	}
+
+	if ((F & OPT_FixMasterServer) != 0)
+	{
+		Num = class'MasterServerLink'.default.MasterServerList.Length;
+		for (i = 0; i < Num; i++)
+		{
+			if (class'MasterServerLink'.default.MasterServerList[i].Port == MASTER_PORT)
+			{
+				Str = class'MasterServerLink'.default.MasterServerList[i].Address;
+				if (Str ~= "ut2004master1.epicgames.com" ||
+					Str ~= "ut2004master2.epicgames.com" ||
+					Str ~= "utmaster.openspy.net")
+				{
+					bHasEpicMasterServer = true;
+					break;
+				}
+			}
+		}
+
+		if (bHasEpicMasterServer)
+		{
+			// EMasterServer value, unpacked from RepFlags.
+			switch ((F >>> OPT_MasterShift) & 3)
+			{
+				case 0: // MS_333networks
+					Addr = "ut2004master.333networks.com";
+					break;
+				case 1: // MS_Errorist
+					Addr = "ut2004master.errorist.eu";
+					break;
+				case 2: // MS_333networksAndErrorist
+					Addr = "ut2004master.333networks.com";
+					Addr2 = "ut2004master.errorist.eu";
+					break;
+				default: // MS_FragNet
+					Addr = "master.frag-net.com";
+			}
+
+			if (Addr2 != "")
+			{
+				class'MasterServerLink'.default.MasterServerList.Length = 2;
+				class'MasterServerLink'.default.MasterServerList[1].Address = Addr2;
+				class'MasterServerLink'.default.MasterServerList[1].Port = MASTER_PORT;
+			}
+			else
+				class'MasterServerLink'.default.MasterServerList.Length = 1;
+			class'MasterServerLink'.default.MasterServerList[0].Address = Addr;
+			class'MasterServerLink'.default.MasterServerList[0].Port = MASTER_PORT;
+			class'MasterServerLink'.static.StaticSaveConfig();
+		}
+		else
+			Log("Warning: Default Epic master server not found. Skipping master server modification.");
 	}
 }
 
@@ -286,11 +290,10 @@ defaultproperties
 	FriendlyName="UTOptimizer"
 	Description="Runs console commands on behalf of clients to reduce crashes, keep cache, fix networking, and improve performance. By default everything is enabled."
 	RemoteRole=ROLE_SimulatedProxy
-	bSkipActorPropertyReplication=false
-	bOnlyDirtyReplication=false
 	bAlwaysRelevant=true
+	// Info's bOnlyDirtyReplication=true and bSkipActorPropertyReplication=true are kept: RepFlags
+	// never changes, so after the initial bunch the server skips this actor almost for free.
 
-	bCollectGarbage=true
 	bSaveCache=true
 	bFixCacheSizeMegs=true
 	bFixReduceMouseLag=true
@@ -298,8 +301,6 @@ defaultproperties
 	bFixRenderer=true
 	bFix90FPS=true
 	bFixMasterServer=true
-	SelectedMasterServer=MS_OpenSpy
+	SelectedMasterServer=MS_FragNet
 	bDeleteServerCache=true
-
-	bDebugClient=false
 }
