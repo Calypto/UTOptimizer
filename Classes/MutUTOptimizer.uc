@@ -24,7 +24,8 @@ const OPT_FixRenderer        = 16;
 const OPT_Fix90FPS           = 32;
 const OPT_FixMasterServer    = 64;
 const OPT_DeleteServerCache  = 128;
-const OPT_MasterShift        = 8;
+const OPT_FixDrawDistanceLOD = 256;
+const OPT_MasterShift        = 9;
 
 const MASTER_PORT = 28902;
 
@@ -37,6 +38,7 @@ var config bool bFix90FPS;
 var config bool bFixMasterServer;
 var config EMasterServer SelectedMasterServer;
 var config bool bDeleteServerCache;
+var config bool bFixDrawDistanceLOD;
 
 // The server's settings packed into one non-config int. Config properties are only replicated
 // when they are non-zero (UnChan.cpp: the baseline zeroes them), so a server-side false/0 never
@@ -63,6 +65,7 @@ static function FillPlayInfo(PlayInfo PlayInfo)
 	PlayInfo.AddSetting("UTOptimizer", "bFixMasterServer", "Fix player's master server", 0, 1, "Check");
 	PlayInfo.AddSetting("UTOptimizer", "SelectedMasterServer", "Master server(s) to use:", 0, 1, "Select", "MS_333networks;333networks;MS_Errorist;Errorist;MS_333networksAndErrorist;333networks+Errorist;MS_FragNet;master.frag-net.com");
 	PlayInfo.AddSetting("UTOptimizer", "bDeleteServerCache", "Delete server browser cache", 0, 1, "Check");
+	PlayInfo.AddSetting("UTOptimizer", "bFixDrawDistanceLOD", "Fix draw distance", 0, 1, "Check");
 }
 
 static event string GetDescriptionText(string PropName)
@@ -78,6 +81,7 @@ static event string GetDescriptionText(string PropName)
 		case "bFixMasterServer": return "If a player has at least one Epic or OpenSpy master server, replace with the following from the list.";
 		case "SelectedMasterServer": return "333networks/Errorist lower ping to EU, master.frag-net.com lower ping to NA";
 		case "bDeleteServerCache": return "Deletes GUI2K4.UT2k4ServerBrowser ServerCache";
+		case "bFixDrawDistanceLOD": return "DrawDistanceLOD=1.0; full fog distance in maps with distance fog";
 	}
 
 	return Super.GetDescriptionText(PropName);
@@ -96,6 +100,7 @@ function PostBeginPlay()
 	if (bFix90FPS)          F = F | OPT_Fix90FPS;
 	if (bFixMasterServer)   F = F | OPT_FixMasterServer;
 	if (bDeleteServerCache) F = F | OPT_DeleteServerCache;
+	if (bFixDrawDistanceLOD) F = F | OPT_FixDrawDistanceLOD;
 	RepFlags = F | (int(SelectedMasterServer) << OPT_MasterShift);
 
 	// Nothing to apply on a dedicated server; stop Tick from running all match.
@@ -103,8 +108,8 @@ function PostBeginPlay()
 		Disable('Tick');
 }
 
-// Sets ClassName.Prop to Value (and saves it) if the current value differs.
-simulated final function SetProperty(PlayerController PC, string ClassName, string Prop, EPropType PropType, string Value)
+// Sets ClassName.Prop to Value (and saves it) if the current value differs. Returns true if it did.
+simulated final function bool SetProperty(PlayerController PC, string ClassName, string Prop, EPropType PropType, string Value)
 {
 	local string Existing;
 	local bool bDiffers;
@@ -128,6 +133,7 @@ simulated final function SetProperty(PlayerController PC, string ClassName, stri
 		log("UTOptimizer: Modifying" @ ClassName @ Prop @ "old value=" $ Existing @ "new value=" $ Value);
 		PC.ConsoleCommand("set" @ ClassName @ Prop @ Value);
 	}
+	return bDiffers;
 }
 
 simulated function Tick(float DeltaTime)
@@ -190,6 +196,15 @@ simulated function Tick(float DeltaTime)
 				}
 			}
 		}
+	}
+
+	// The viewport client class (WinDrv.WindowsClient, SDLDrv.SDLClient) is resolved through the ini,
+	// as GUI2K4.UT2K4Tab_DetailSettings does. The engine only applies DrawDistanceLOD at map load
+	// (UnGame.cpp), so update this map's zones too.
+	if ((F & OPT_FixDrawDistanceLOD) != 0)
+	{
+		if (SetProperty(PC, "ini:Engine.Engine.ViewportManager", "DrawDistanceLOD", PT_float, "1.0"))
+			Level.UpdateDistanceFogLOD(1.0);
 	}
 
 	if ((F & OPT_FixNetSettings) != 0)
@@ -303,4 +318,5 @@ defaultproperties
 	bFixMasterServer=true
 	SelectedMasterServer=MS_FragNet
 	bDeleteServerCache=true
+	bFixDrawDistanceLOD=true
 }
