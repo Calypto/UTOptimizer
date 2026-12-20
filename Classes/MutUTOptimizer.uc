@@ -78,7 +78,7 @@ static event string GetDescriptionText(string PropName)
 		case "bFixNetSettings": return "KeepAliveTime=0.2, Max(Internet)ClientRate=100000000, bDynamicNetSpeed=False, Netspeed 100000000, MaxSimultaneousPings=50, bStandardServersOnly=False";
 		case "bFixRenderer": return "DesiredRefreshRate=0, UseVSync=False, D3D/D3D9: UseHardwareTL=True, UseHardwareVS=True, D3D: OverrideDesktopRefreshRate=False, OpenGL: UseVBO=True for >30% higher CPU FPS. D3D11Drv: UseVSync=False only";
 		case "bFix90FPS": return "If MaxClientFrameRate<120 or is 200, set to 240";
-		case "bFixMasterServer": return "If a player has at least one Epic or OpenSpy master server, replace with the following from the list.";
+		case "bFixMasterServer": return "Replaces a player's Epic/OpenSpy master server entries with the server(s) selected below, or removes them if those are already listed. Other entries are kept.";
 		case "SelectedMasterServer": return "333networks/Errorist lower ping to EU, master.frag-net.com lower ping to NA";
 		case "bDeleteServerCache": return "Deletes GUI2K4.UT2k4ServerBrowser ServerCache";
 		case "bFixDrawDistanceLOD": return "DrawDistanceLOD=1.0; full fog distance in maps with distance fog";
@@ -139,9 +139,9 @@ simulated final function bool SetProperty(PlayerController PC, string ClassName,
 simulated function Tick(float DeltaTime)
 {
 	local PlayerController PC;
-	local int F, i, Num;
+	local int F, i, Num, Last;
 	local string Str, RenDev, Addr, Addr2;
-	local bool bHasEpicMasterServer;
+	local bool bHasEpicMasterServer, bHave, bHave2;
 
 	PC = Level.GetLocalPlayerController();
 	if (PC == None)
@@ -245,57 +245,94 @@ simulated function Tick(float DeltaTime)
 		}
 	}
 
+	// Only the dead (Epic/OpenSpy) entries are touched: 3374 lists several master servers, each with
+	// a Group field this 3369-compiled class can't name, and those must survive.
 	if ((F & OPT_FixMasterServer) != 0)
 	{
+		// EMasterServer value, unpacked from RepFlags.
+		switch ((F >>> OPT_MasterShift) & 3)
+		{
+			case 0: // MS_333networks
+				Addr = "ut2004master.333networks.com";
+				break;
+			case 1: // MS_Errorist
+				Addr = "ut2004master.errorist.eu";
+				break;
+			case 2: // MS_333networksAndErrorist
+				Addr = "ut2004master.333networks.com";
+				Addr2 = "ut2004master.errorist.eu";
+				break;
+			default: // MS_FragNet
+				Addr = "master.frag-net.com";
+		}
+
+		// Pass 1: which selected servers are already listed, and is there a dead entry. This has to
+		// finish before anything is replaced, or a selected server listed after a dead entry would be
+		// added twice.
+		bHave2 = Addr2 == "";
 		Num = class'MasterServerLink'.default.MasterServerList.Length;
 		for (i = 0; i < Num; i++)
 		{
-			if (class'MasterServerLink'.default.MasterServerList[i].Port == MASTER_PORT)
-			{
-				Str = class'MasterServerLink'.default.MasterServerList[i].Address;
-				if (Str ~= "ut2004master1.epicgames.com" ||
-					Str ~= "ut2004master2.epicgames.com" ||
-					Str ~= "utmaster.openspy.net")
-				{
-					bHasEpicMasterServer = true;
-					break;
-				}
-			}
+			Str = class'MasterServerLink'.default.MasterServerList[i].Address;
+			if (Str ~= Addr)
+				bHave = true;
+			else if (Str ~= Addr2)
+				bHave2 = true;
+			else if (!bHasEpicMasterServer &&
+				class'MasterServerLink'.default.MasterServerList[i].Port == MASTER_PORT &&
+				(Str ~= "ut2004master1.epicgames.com" ||
+				 Str ~= "ut2004master2.epicgames.com" ||
+				 Str ~= "utmaster.openspy.net"))
+				bHasEpicMasterServer = true;
 		}
 
 		if (bHasEpicMasterServer)
 		{
-			// EMasterServer value, unpacked from RepFlags.
-			switch ((F >>> OPT_MasterShift) & 3)
+			// Pass 2: each dead entry becomes a selected server that is still missing (only Address
+			// changes; Port is already MASTER_PORT and 3374's Group is kept). Dead entries left over
+			// once every selected server is listed are removed.
+			i = 0;
+			while (i < Num)
 			{
-				case 0: // MS_333networks
-					Addr = "ut2004master.333networks.com";
-					break;
-				case 1: // MS_Errorist
-					Addr = "ut2004master.errorist.eu";
-					break;
-				case 2: // MS_333networksAndErrorist
-					Addr = "ut2004master.333networks.com";
-					Addr2 = "ut2004master.errorist.eu";
-					break;
-				default: // MS_FragNet
-					Addr = "master.frag-net.com";
+				Str = class'MasterServerLink'.default.MasterServerList[i].Address;
+				if (class'MasterServerLink'.default.MasterServerList[i].Port == MASTER_PORT &&
+					(Str ~= "ut2004master1.epicgames.com" ||
+					 Str ~= "ut2004master2.epicgames.com" ||
+					 Str ~= "utmaster.openspy.net"))
+				{
+					if (!bHave)
+					{
+						class'MasterServerLink'.default.MasterServerList[i].Address = Addr;
+						bHave = true;
+						Last = i++;
+					}
+					else if (!bHave2)
+					{
+						class'MasterServerLink'.default.MasterServerList[i].Address = Addr2;
+						bHave2 = true;
+						i++;
+					}
+					else
+					{
+						class'MasterServerLink'.default.MasterServerList.Remove(i, 1);
+						Num--;
+					}
+				}
+				else
+					i++;
 			}
 
-			if (Addr2 != "")
+			// Both selected and only one dead entry, which took Addr: add Addr2 right after it as a
+			// copy of that entry. A struct copy copies the whole runtime struct (CopySingleValue), so
+			// on 3374 the new entry gets the same Group.
+			if (!bHave2)
 			{
-				class'MasterServerLink'.default.MasterServerList.Length = 2;
-				class'MasterServerLink'.default.MasterServerList[1].Address = Addr2;
-				class'MasterServerLink'.default.MasterServerList[1].Port = MASTER_PORT;
+				class'MasterServerLink'.default.MasterServerList.Insert(Last + 1, 1);
+				class'MasterServerLink'.default.MasterServerList[Last + 1] = class'MasterServerLink'.default.MasterServerList[Last];
+				class'MasterServerLink'.default.MasterServerList[Last + 1].Address = Addr2;
 			}
-			else
-				class'MasterServerLink'.default.MasterServerList.Length = 1;
-			class'MasterServerLink'.default.MasterServerList[0].Address = Addr;
-			class'MasterServerLink'.default.MasterServerList[0].Port = MASTER_PORT;
 			class'MasterServerLink'.static.StaticSaveConfig();
 		}
-		else
-			Log("Warning: Default Epic master server not found. Skipping master server modification.");
 	}
 }
 
